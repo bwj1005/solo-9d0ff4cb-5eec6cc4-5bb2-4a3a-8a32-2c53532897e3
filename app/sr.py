@@ -20,12 +20,30 @@ from __future__ import annotations
 
 import heapq
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
+
+from .spcache import SPSourceCache
 
 INF = float("inf")
 
 ADJACENCY = "adjacency"
 NODE = "node"
+
+# A cache is normally the topology-wide shared ``SPSourceCache``.  A plain
+# dict mapping source node -> (dist, count) is still accepted for callers
+# that want a single-call-only cache (and for backwards compatibility).
+SpCache = Union[SPSourceCache, dict[str, tuple[dict[str, int], dict[str, int]]]]
+
+
+def _forward_sp(
+    cache: SpCache, graph: "Graph", source: str
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return cached (dist, count) for a forward Dijkstra from ``source``."""
+    if isinstance(cache, SPSourceCache):
+        return cache.forward(graph, source)
+    if source not in cache:
+        cache[source] = graph.shortest_paths_from(source)
+    return cache[source]
 
 
 class GraphError(ValueError):
@@ -218,24 +236,31 @@ def node_segment_usable(
     prefix: list[int],
     i: int,
     k: int,
-    sp_cache: dict[int, tuple[dict[str, int], dict[str, int]]],
+    sp_cache: SpCache,
 ) -> bool:
     """True iff the specified sub-path ``path[i..k]`` is the *unique*
     shortest path from ``path[i]`` to ``path[k]`` under current costs."""
-    if i not in sp_cache:
-        sp_cache[i] = graph.shortest_paths_from(path[i])
-    dist, count = sp_cache[i]
+    dist, count = _forward_sp(sp_cache, graph, path[i])
     target = path[k]
     return dist.get(target) == prefix[k] - prefix[i] and count.get(target) == 1
 
 
-def plan(graph: Graph, path: list[str], label_limit: int) -> PlanResult:
+def plan(
+    graph: Graph,
+    path: list[str],
+    label_limit: int,
+    cache: Optional[SPSourceCache] = None,
+) -> PlanResult:
     """Compute a minimum-label segment stack realising ``path``.
 
     DP over path positions: ``dp[k]`` = minimum labels to cover the first
     ``k`` hops.  Transitions: an adjacency segment over one hop (always
     available), or a node segment ``i -> k`` when usable.  Ties are broken
     in favour of node segments, longest jump first.
+
+    All SSSP results are taken from ``cache`` when provided (the
+    topology-wide shared cache used by the API); otherwise a private
+    per-call cache is used.
     """
     if label_limit < 1:
         raise GraphError("label limit must be a positive integer")
@@ -245,7 +270,7 @@ def plan(graph: Graph, path: list[str], label_limit: int) -> PlanResult:
     dp = [big] * (n + 1)
     dp[0] = 0
     choice: list[Optional[tuple[int, str]]] = [None] * (n + 1)
-    sp_cache: dict[int, tuple[dict[str, int], dict[str, int]]] = {}
+    sp_cache: SpCache = cache if cache is not None else SPSourceCache()
     for k in range(1, n + 1):
         best = dp[k - 1] + 1
         ch = (k - 1, ADJACENCY)
@@ -329,6 +354,7 @@ def find_earliest_deviation(
     seg_start: int,
     seg_end: int,
     segment_index: int,
+    cache: Optional[SPSourceCache] = None,
 ) -> Deviation:
     """Earliest hop where traffic on the node segment
     ``path[seg_start] -> path[seg_end]`` may leave the specified path.
@@ -338,10 +364,15 @@ def find_earliest_deviation(
     itself a shortest path and some link ``(path[j], w)`` with
     ``w != path[j+1]`` lies on a shortest src->dst path.  Scanning ``j``
     ascending therefore finds the earliest possibly-deviating hop.
+
+    SSSP results come from the shared ``cache`` when given (the forward
+    result from ``seg_start`` is normally already warm from the uniqueness
+    check); otherwise a private cache is used.
     """
+    sp = cache if cache is not None else SPSourceCache()
     src, dst = path[seg_start], path[seg_end]
-    dist_s, _ = graph.shortest_paths_from(src)
-    dist_t = graph.distances_to(dst)
+    dist_s, _ = sp.forward(graph, src)
+    dist_t = sp.reverse(graph, dst)
     total = dist_s.get(dst)
     if total is None:
         return Deviation(
@@ -393,11 +424,15 @@ def find_earliest_deviation(
 
 
 def validate_stack(
-    graph: Graph, path: list[str], segments: list[Segment], label_limit: int
+    graph: Graph,
+    path: list[str],
+    segments: list[Segment],
+    label_limit: int,
+    cache: Optional[SPSourceCache] = None,
 ) -> None:
     """Raise ``GraphError`` unless ``segments`` realise ``path`` hop by hop
     within ``label_limit`` under current costs.  Used when a stack is
-    registered."""
+    registered.  SSSP results are shared via ``cache`` when provided."""
     if not segments:
         raise GraphError("segment stack is empty")
     if len(segments) > label_limit:
@@ -406,7 +441,7 @@ def validate_stack(
         )
     prefix = path_prefix_costs(graph, path)
     n = len(path) - 1
-    sp_cache: dict[int, tuple[dict[str, int], dict[str, int]]] = {}
+    sp_cache: SpCache = cache if cache is not None else SPSourceCache()
     pos = 0
     for idx, seg in enumerate(segments):
         m = len(seg.hops) - 1
@@ -428,16 +463,24 @@ def validate_stack(
 
 
 def revalidate(
-    graph: Graph, path: list[str], segments: list[Segment], label_limit: int
+    graph: Graph,
+    path: list[str],
+    segments: list[Segment],
+    label_limit: int,
+    cache: Optional[SPSourceCache] = None,
 ) -> RevalidationResult:
     """Re-check a registered stack against current costs.
 
     Adjacency segments pin their link and never deviate.  Node segments are
     re-checked; on the first unsafe one, report the earliest possibly
     deviating hop and compute an alternative stack under the new costs.
+
+    The uniqueness checks, deviation scan and alternative planner all share
+    ``cache`` (the topology-wide cache in the API); without one a private
+    per-call cache is used.
     """
     prefix = path_prefix_costs(graph, path)
-    sp_cache: dict[int, tuple[dict[str, int], dict[str, int]]] = {}
+    sp_cache: SpCache = cache if cache is not None else SPSourceCache()
     pos = 0
     for idx, seg in enumerate(segments):
         m = len(seg.hops) - 1
@@ -450,8 +493,10 @@ def revalidate(
         else:
             k = pos + m
             if not node_segment_usable(graph, path, prefix, pos, k, sp_cache):
-                deviation = find_earliest_deviation(graph, path, prefix, pos, k, idx)
-                alternative = plan(graph, path, label_limit)
+                deviation = find_earliest_deviation(
+                    graph, path, prefix, pos, k, idx, cache=sp_cache
+                )
+                alternative = plan(graph, path, label_limit, cache=sp_cache)
                 return RevalidationResult("at_risk", deviation, alternative)
         pos += m
     return RevalidationResult("valid", None, None)

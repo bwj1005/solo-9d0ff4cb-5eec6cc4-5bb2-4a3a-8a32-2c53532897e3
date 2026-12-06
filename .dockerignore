@@ -1,0 +1,15 @@
+# Keep the Docker build context small; the image only needs the runtime
+# requirements and the app package (see Dockerfile).
+.tools/
+.venv/
+.git/
+.pytest_cache/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+tests/
+scripts/
+docs/
+REPORT.md
+*.md
+!README.md

@@ -15,6 +15,17 @@ class EdgeIn(BaseModel):
 class TopologyCreate(BaseModel):
     name: str = Field(min_length=1, examples=["backbone"])
     edges: list[EdgeIn] = Field(min_length=1)
+    cache_max_sources: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=10000,
+        description=(
+            "Maximum number of single-source shortest-path results retained "
+            "in this topology's shared cache (LRU). Defaults to the "
+            "SR_SP_CACHE_MAX_SOURCES environment variable, then 16."
+        ),
+        examples=[8],
+    )
 
 
 class TopologyResponse(BaseModel):
@@ -24,6 +35,31 @@ class TopologyResponse(BaseModel):
     nodes: list[str]
     edges: list[EdgeIn]
     created_at: str
+    cache_max_sources: int = 16
+    cache_hits: int = 0
+    compute_count: int = 0
+
+
+class CacheEntryModel(BaseModel):
+    direction: Literal["forward", "reverse"]
+    source: str
+
+
+class CacheStatsResponse(BaseModel):
+    topology_id: str
+    max_sources: int
+    entry_count: int
+    cache_hits: int
+    compute_count: int
+    capacity_evictions: int
+    invalidated_entries: int
+    entries: list[CacheEntryModel]
+
+
+class CacheOverviewResponse(BaseModel):
+    topologies: list[CacheStatsResponse]
+    total_cache_hits: int
+    total_compute_count: int
 
 
 class PlanRequest(BaseModel):

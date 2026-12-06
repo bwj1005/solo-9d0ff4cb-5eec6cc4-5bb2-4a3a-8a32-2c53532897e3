@@ -4,6 +4,8 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException
 
 from .models import (
+    CacheOverviewResponse,
+    CacheStatsResponse,
     CostUpdateRequest,
     CostUpdateResponse,
     PlanRequest,
@@ -50,6 +52,7 @@ def _registration_or_404(topo: dict, registration_id: str) -> dict:
 
 def _topology_response(rec: dict) -> TopologyResponse:
     graph: Graph = rec["graph"]
+    cache = rec["sp_cache"]
     return TopologyResponse(
         id=rec["id"],
         name=rec["name"],
@@ -57,6 +60,9 @@ def _topology_response(rec: dict) -> TopologyResponse:
         nodes=graph.nodes(),
         edges=graph.edges(),
         created_at=rec["created_at"],
+        cache_max_sources=cache.max_sources,
+        cache_hits=cache.cache_hits,
+        compute_count=cache.compute_count,
     )
 
 
@@ -82,12 +88,56 @@ def root() -> dict:
         "service": "offline segment routing orchestrator",
         "docs": "/docs",
         "health": "/health",
+        "cache_stats": "/cache-stats",
     }
 
 
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
+
+
+@app.get("/cache-stats", response_model=CacheOverviewResponse, tags=["cache"])
+def cache_overview() -> CacheOverviewResponse:
+    """Cumulative cache-hit / actual-Dijkstra counts for every topology."""
+    items: list[CacheStatsResponse] = []
+    total_hits = 0
+    total_computes = 0
+    for topo in store.list_topologies():
+        with topo["lock"]:
+            stats = topo["sp_cache"].stats()
+        items.append(CacheStatsResponse(topology_id=topo["id"], **stats))
+        total_hits += stats["cache_hits"]
+        total_computes += stats["compute_count"]
+    return CacheOverviewResponse(
+        topologies=items,
+        total_cache_hits=total_hits,
+        total_compute_count=total_computes,
+    )
+
+
+@app.get(
+    "/topologies/{topology_id}/cache-stats",
+    response_model=CacheStatsResponse,
+    tags=["cache"],
+)
+@app.get(
+    "/topologies/{topology_id}/cache",
+    response_model=CacheStatsResponse,
+    include_in_schema=False,
+)
+def topology_cache_stats(topology_id: str) -> CacheStatsResponse:
+    """Per-topology shared SSSP cache state and cumulative counters.
+
+    ``cache_hits`` counts SSSP results served from the shared cache;
+    ``compute_count`` counts Dijkstra runs actually executed.  Counters
+    are cumulative across re-pricing versions and only reset when the
+    in-memory store is reset (process restart / test reset).
+    """
+    topo = _topology_or_404(topology_id)
+    with topo["lock"]:
+        stats = topo["sp_cache"].stats()
+    return CacheStatsResponse(topology_id=topo["id"], **stats)
 
 
 @app.post("/topologies", status_code=201, response_model=TopologyResponse)
@@ -99,7 +149,10 @@ def create_topology(body: TopologyCreate) -> TopologyResponse:
             graph.add_edge(edge.source, edge.target, edge.cost)
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _topology_response(store.create_topology(body.name, graph))
+    record = store.create_topology(
+        body.name, graph, cache_max_sources=body.cache_max_sources
+    )
+    return _topology_response(record)
 
 
 @app.get("/topologies/{topology_id}", response_model=TopologyResponse)
@@ -118,7 +171,13 @@ def create_plan(topology_id: str, body: PlanRequest) -> PlanResponse:
     """
     topo = _topology_or_404(topology_id)
     try:
-        result = plan(topo["graph"], body.path, body.label_limit)
+        with topo["lock"]:
+            result = plan(
+                topo["graph"],
+                body.path,
+                body.label_limit,
+                cache=topo["sp_cache"],
+            )
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return PlanResponse(**result.to_dict())
@@ -136,7 +195,14 @@ def create_registration(
     topo = _topology_or_404(topology_id)
     try:
         segments = [Segment.from_dict(s.model_dump()) for s in body.segments]
-        validate_stack(topo["graph"], body.path, segments, body.label_limit)
+        with topo["lock"]:
+            validate_stack(
+                topo["graph"],
+                body.path,
+                segments,
+                body.label_limit,
+                cache=topo["sp_cache"],
+            )
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     reg = store.create_registration(topo, body.path, body.label_limit, segments)
@@ -193,7 +259,14 @@ def revalidate_registration(topology_id: str, registration_id: str) -> Revalidat
     reg = _registration_or_404(topo, registration_id)
     segments = [Segment.from_dict(s) for s in reg["segments"]]
     try:
-        result = revalidate(topo["graph"], reg["path"], segments, reg["label_limit"])
+        with topo["lock"]:
+            result = revalidate(
+                topo["graph"],
+                reg["path"],
+                segments,
+                reg["label_limit"],
+                cache=topo["sp_cache"],
+            )
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

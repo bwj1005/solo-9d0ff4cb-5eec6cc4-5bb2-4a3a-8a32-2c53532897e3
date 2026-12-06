@@ -5,6 +5,10 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    environment:
+      # Max SSSP source results retained in each topology's shared cache.
+      # Per-topology caps can also be set via cache_max_sources on POST /topologies.
+      SR_SP_CACHE_MAX_SOURCES: ${SR_SP_CACHE_MAX_SOURCES:-16}
     healthcheck:
       test:
         - CMD
